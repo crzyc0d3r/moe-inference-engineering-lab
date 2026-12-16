@@ -15,8 +15,8 @@ Most of the interesting engineering lives in that gap, and most of it is invisib
 only measure one number called "MoE time." This lab makes each piece explicit and runnable:
 
 - **routing → dispatch → grouped GEMM → combine**, timed stage by stage
-- **residency math** (`B(weights) = P × B(stored)`), kept strictly separate from activated params
-- **dispatch payload accounting** (`B(dispatch) = T × K × H × b`) split by communication domain
+- **residency math** ($`B_{\mathrm{weights}} = P B_{\mathrm{stored}}`$), kept strictly separate from activated params
+- **dispatch payload accounting** ($`B_{\mathrm{dispatch}} = T K H b`$) split by communication domain
 - **placement, replication, and the rank-level tail** that one hot expert creates
 - **the correctness boundary**: which optimizations preserve the model's output and which quietly change it
 
@@ -40,34 +40,7 @@ that the activated count is recorded for reporting and never enters a byte calcu
 
 ## The serving path
 
-```mermaid
-flowchart TD
-    X["Token batch<br/>(T, hidden)"] --> R["Router<br/>score every eligible expert"]
-    R --> TK["Top-k<br/>keep indices + routing weights"]
-    TK --> A["Assignments<br/>T x K rows, not T"]
-    A --> P["Permutation<br/>sort rows into expert order<br/>record inverse mapping"]
-    P --> G["Grouped GEMM<br/>one launch, several expert matrices<br/>optional fixed-size padding"]
-    G --> C["Combine / unpermute<br/>inverse mapping, apply weights,<br/>sum per token ID"]
-    C --> Y["Layer output<br/>(T, hidden)"]
-
-    P -. "remote assignments" .-> NET["All-to-all dispatch<br/>token vector + routing metadata"]
-    NET -. "results return" .-> C
-
-    subgraph MEAS["Measured separately - one timer cannot find the slow stage"]
-        R
-        P
-        G
-        C
-    end
-
-    subgraph DIST["Multi-GPU concerns"]
-        NET
-        PL["Expert placement<br/>intra-node vs cross-node links"]
-        IMB["Load imbalance<br/>slowest GPU sets step latency"]
-    end
-    PL --- NET
-    IMB --- G
-```
+![MoE Inference Engineering Lab · Architecture and data flow](docs/architecture.svg)
 
 Three facts the diagram encodes, each of which the code enforces:
 
@@ -86,7 +59,7 @@ Three facts the diagram encodes, each of which the code enforces:
 | `moe/dispatch.py` | The reversible plumbing. `build_assignments` flattens routing into `(token, expert, weight)` triples; `permute` sorts them into contiguous per-expert blocks and records the inverse mapping; `gather_rows` materializes the permuted matrix (one full hidden vector per assignment — the reason dispatch bytes scale with `T*K`); `combine` unpermutes, scales by routing weight, and sums per token ID. |
 | `moe/experts.py` | `ExpertBank` holds `num_experts` independent SwiGLU MLPs. `grouped_gemm` executes the per-expert matrices and reports `GroupedGemmStats`: kernel launches, rows executed, and rows that were pure padding. Grouping changes only the launch count; padding buys fixed shapes with real arithmetic. |
 | `moe/layer.py` | `MoELayer` wires router + dispatch + experts + combine into one step and returns `StageTimings` for routing, permutation, expert GEMM, and combine **separately**. `dense_reference` runs the equivalent dense FFN for comparison. |
-| `moe/memory.py` | `ResidencyModel` implements `B(weights) = P * B(stored)`, KV bytes per token, KV token capacity after weights and reserved space, and minimum GPU count. `ParallelLayout` encodes the TP/EP/DP relationship (EP group = TP * DP, attention tensor-parallel *within* each data-parallel group). |
+| `moe/memory.py` | `ResidencyModel` implements $`B_{\mathrm{weights}} = P B_{\mathrm{stored}}`$, KV bytes per token, KV token capacity after weights and reserved space, and minimum GPU count. `ParallelLayout` encodes the TP/EP/DP relationship (EP group = TP * DP, attention tensor-parallel *within* each data-parallel group). |
 | `moe/placement.py` | `Topology` models nodes, in-server and cross-server link bandwidth. `Placement` maps logical experts to GPUs, supports replicas, and prefers a local copy when one exists. `account_communication` charges every assignment's bytes to `local` / `intra_node` / `inter_node` and records which **expert pairs** generate traffic. `dispatch_payload_upper_bound` is the `T * K * H * b` bound. |
 | `moe/imbalance.py` | `analyze_step` attributes assignment counts to GPUs and derives step latency from the **slowest** GPU, plus idle time, skew ratio, and coefficient of variation. `rebalance_by_replication` greedily copies hot experts onto idle GPUs. |
 | `moe/topk_study.py` | The correctness boundary. `topk_reduction_study` compares executing fewer experts — either renormalized to sum to one, or rescaled to carry the full reference set's normalization mass — against the model's own full-k output. `quantization_error` does the round-trip for activation quantization. |
@@ -136,7 +109,7 @@ Reducing top-k is **not** a cheaper form of expert parallelism. Expert paralleli
 ## Running it
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 
 python demo.py           # the four-token worked example, step by step
 python benchmark.py      # full sweep: batch shape, kernel path, placement, memory, top-k
