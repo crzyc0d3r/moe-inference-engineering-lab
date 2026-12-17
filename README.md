@@ -56,23 +56,23 @@ Three facts the diagram encodes, each of which the code enforces:
 | File | Responsibility |
 | --- | --- |
 | `moe/router.py` | `Router` scores all experts and keeps the top-k. Implements the three weight-normalization rules (`softmax_then_topk`, `topk_then_softmax`, `none`), shared experts that run for every token, and the `reference_k` hook used by the top-k reduction study. `RoutingResult.num_assignments` is where "assignments are not tokens" is made concrete. |
-| `moe/dispatch.py` | The reversible plumbing. `build_assignments` flattens routing into `(token, expert, weight)` triples; `permute` sorts them into contiguous per-expert blocks and records the inverse mapping; `gather_rows` materializes the permuted matrix (one full hidden vector per assignment — the reason dispatch bytes scale with `T*K`); `combine` unpermutes, scales by routing weight, and sums per token ID. |
+| `moe/dispatch.py` | The reversible plumbing. `build_assignments` flattens routing into `(token, expert, weight)` triples; `permute` sorts them into contiguous per-expert blocks and records the inverse mapping; `gather_rows` materializes the permuted matrix (one full hidden vector per assignment — the reason dispatch bytes scale with $`TK`$); `combine` unpermutes, scales by routing weight, and sums per token ID. |
 | `moe/experts.py` | `ExpertBank` holds `num_experts` independent SwiGLU MLPs. `grouped_gemm` executes the per-expert matrices and reports `GroupedGemmStats`: kernel launches, rows executed, and rows that were pure padding. Grouping changes only the launch count; padding buys fixed shapes with real arithmetic. |
 | `moe/layer.py` | `MoELayer` wires router + dispatch + experts + combine into one step and returns `StageTimings` for routing, permutation, expert GEMM, and combine **separately**. `dense_reference` runs the equivalent dense FFN for comparison. |
-| `moe/memory.py` | `ResidencyModel` implements $`B_{\mathrm{weights}} = P B_{\mathrm{stored}}`$, KV bytes per token, KV token capacity after weights and reserved space, and minimum GPU count. `ParallelLayout` encodes the TP/EP/DP relationship (EP group = TP * DP, attention tensor-parallel *within* each data-parallel group). |
-| `moe/placement.py` | `Topology` models nodes, in-server and cross-server link bandwidth. `Placement` maps logical experts to GPUs, supports replicas, and prefers a local copy when one exists. `account_communication` charges every assignment's bytes to `local` / `intra_node` / `inter_node` and records which **expert pairs** generate traffic. `dispatch_payload_upper_bound` is the `T * K * H * b` bound. |
+| `moe/memory.py` | `ResidencyModel` implements $`B_{\mathrm{weights}} = P B_{\mathrm{stored}}`$, KV bytes per token, KV token capacity after weights and reserved space, and minimum GPU count. `ParallelLayout` encodes the TP/EP/DP relationship ($`\mathrm{EP}=\mathrm{TP}\times\mathrm{DP}`$, attention tensor-parallel *within* each data-parallel group). |
+| `moe/placement.py` | `Topology` models nodes, in-server and cross-server link bandwidth. `Placement` maps logical experts to GPUs, supports replicas, and prefers a local copy when one exists. `account_communication` charges every assignment's bytes to `local` / `intra_node` / `inter_node` and records which **expert pairs** generate traffic. `dispatch_payload_upper_bound` is the $`TKHb`$ bound. |
 | `moe/imbalance.py` | `analyze_step` attributes assignment counts to GPUs and derives step latency from the **slowest** GPU, plus idle time, skew ratio, and coefficient of variation. `rebalance_by_replication` greedily copies hot experts onto idle GPUs. |
 | `moe/topk_study.py` | The correctness boundary. `topk_reduction_study` compares executing fewer experts — either renormalized to sum to one, or rescaled to carry the full reference set's normalization mass — against the model's own full-k output. `quantization_error` does the round-trip for activation quantization. |
 | `moe/diagnose.py` | `diagnose` turns one step's measurements into ranked next-measurement suggestions; `DIAGNOSTIC_TABLE` maps common symptoms to the measurement that distinguishes them. |
 | `demo.py` | The four-token, four-expert, top-2 worked example, end to end, asserting that dispatch+combine equals the direct weighted sum. Start here. |
 | `benchmark.py` | The one-variable-at-a-time harness: batch-shape sweep, kernel path sweep, placement/communication sweep, residency table, top-k reduction study, and diagnosis. |
-| `tests/test_moe.py` | 21 tests covering permutation invertibility, combine-equals-weighted-sum, grouping and padding being output-preserving, the residency arithmetic, the `T*K*H*b` bound actually bounding, replication reducing remote bytes, and the straggler setting step time. |
+| `tests/test_moe.py` | 21 tests covering permutation invertibility, combine-equals-weighted-sum, grouping and padding being output-preserving, the residency arithmetic, the $`TKHb`$ bound actually bounding, replication reducing remote bytes, and the straggler setting step time. |
 
 ## Where the costs come from
 
 **Dispatch and combine.** Every assignment sends a full hidden vector plus routing metadata
 identifying the token, destination expert, source GPU, and routing weight — the destination
-needs those fields to return its result to the right place. `T * K * H * b` is an upper bound
+needs those fields to return its result to the right place. $`TKHb`$ is an upper bound
 taken *before* locality: assignments that stay on their own GPU cost no bandwidth at all.
 Real traffic depends on how many assignments are remote, which is exactly what placement
 controls. Every MoE layer repeats this exchange, so a small per-layer delay accumulates.
